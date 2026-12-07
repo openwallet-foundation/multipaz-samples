@@ -15,7 +15,7 @@ junit = "4.13.2"
 kotlin = "2.4.10"
 material3 = "1.11.0-alpha07"
 
-multipaz = "0.101.0-SNAPSHOT"
+multipaz = "0.103.0-SNAPSHOT"
 ktor = "3.3.3"
 
 ksp = "2.3.11"

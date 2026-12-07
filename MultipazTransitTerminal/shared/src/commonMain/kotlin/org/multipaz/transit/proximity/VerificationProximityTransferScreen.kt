@@ -51,6 +51,7 @@ import org.multipaz.documenttype.knowntypes.DrivingLicense
 import org.multipaz.documenttype.knowntypes.EUPersonalID
 import org.multipaz.documenttype.knowntypes.PaymentTransaction
 import org.multipaz.documenttype.knowntypes.PhotoID
+import org.multipaz.mdoc.nfc.MdocReaderNfcEngagementType
 import org.multipaz.mdoc.nfc.MdocReaderNfcHandoverOptions
 import org.multipaz.mdoc.nfc.ScanMdocReaderResult
 import org.multipaz.mdoc.nfc.scanMdocReader
@@ -156,7 +157,7 @@ fun ProximityScreen(
                                 },
                                 options = MdocTransportOptions(),
                                 handoverOptions = MdocReaderNfcHandoverOptions(
-                                    useNfcV2 = true
+                                    engagementType = MdocReaderNfcEngagementType.NFC_CCE_ONLY
                                 ),
                                 selectConnectionMethod = { connectionMethods ->
                                     connectionMethods.singleOrNull()
