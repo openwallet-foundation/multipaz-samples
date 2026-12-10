@@ -441,7 +441,7 @@ class IsoMdocReaderSession(
                     )
                     readerEngagement = engagement
                     qrHandover = ReaderEngagement.computeHandover(encodedReaderEngagement)
-                    val qrCodeUri = "mdoc:" + encodedReaderEngagement.toBase64Url()
+                    val qrCodeUri = ReaderEngagement.QR_URI_PREFIX + encodedReaderEngagement.toBase64Url()
                     onQrCodeChanged(qrCodeUri)
                 } else {
                     readerEngagement = null
