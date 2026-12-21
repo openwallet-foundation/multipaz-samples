@@ -5,5 +5,6 @@ This repository contains samples for the [Multipaz SDK](https://github.com/openw
 - [MultipazCodelab](MultipazCodelab/) contains the Utopia Wholesale codelab: a [Holder](MultipazCodelab/Holder/) wallet app and a [LoyaltyReader](MultipazCodelab/LoyaltyReader/) proximity reader (a git submodule).
 - [SimpleVerifierStandalone](SimpleVerifierStandalone/) contains a ISO/IEC 18013-5:2021 mdoc reader for Android using the multipaz-android-legacy library.
 - [IsoMdocReaderLinux](IsoMdocReaderLinux/) contains a Linux Desktop (JVM) ISO mdoc age-verification reader using `multipaz-bthci` for BLE and an external USB-connected NFC reader (`NfcTagReaderUsb`).
+- [SimpleIssuer](SimpleIssuer/) contains a minimal standalone JVM Ktor OpenID4VCI 1.0 issuer sample using `multipaz-issuer`, issuing ISO mDL and EU PID SD-JWT VC with Token Status List revocation.
 
 This is not an official or supported Google product.
