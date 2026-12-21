@@ -12,6 +12,8 @@ import io.ktor.http.HttpHeaders
 import io.ktor.http.HttpStatusCode
 import io.ktor.http.contentType
 import io.ktor.server.testing.testApplication
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import kotlinx.io.bytestring.ByteString
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.add
@@ -44,9 +46,21 @@ import org.multipaz.issuer.openid4vci.OpenId4VciException
 import org.multipaz.issuer.openid4vci.OpenId4VciServer
 import org.multipaz.issuer.openid4vci.ProofPolicy
 import org.multipaz.mdoc.mso.MobileSecurityObject
+import org.multipaz.provisioning.AuthorizationChallenge
+import org.multipaz.provisioning.AuthorizationResponse
+import org.multipaz.provisioning.CredentialKeyAttestation
+import org.multipaz.provisioning.KeyBindingInfo
+import org.multipaz.provisioning.openid4vci.OpenID4VCI
+import org.multipaz.provisioning.openid4vci.OpenID4VCIBackend
+import org.multipaz.provisioning.openid4vci.OpenID4VCIClientPreferences
+import org.multipaz.provisioning.openid4vci.OpenID4VCILocalBackend
 import org.multipaz.revocation.CompressedStatusList
 import org.multipaz.revocation.RevocationStatus
+import org.multipaz.rpc.backend.BackendEnvironment
 import org.multipaz.sdjwt.SdJwt
+import org.multipaz.securearea.CreateKeySettings
+import org.multipaz.securearea.SecureAreaProvider
+import org.multipaz.securearea.software.SoftwareSecureArea
 import org.multipaz.storage.ephemeral.EphemeralStorage
 import org.multipaz.util.fromBase64Url
 import org.multipaz.util.toBase64Url
@@ -55,6 +69,8 @@ import java.net.URI
 import java.net.URLDecoder
 import java.net.URLEncoder
 import java.nio.charset.StandardCharsets
+import kotlin.reflect.KClass
+import kotlin.reflect.cast
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
@@ -407,10 +423,14 @@ class SimpleIssuerTest {
             assertEquals("nosniff", homeResp.headers["X-Content-Type-Options"])
             assertEquals("DENY", homeResp.headers["X-Frame-Options"])
             assertEquals("no-referrer", homeResp.headers["Referrer-Policy"])
-            assertNotNull(homeResp.headers["Content-Security-Policy"])
+            val homeCsp = assertNotNull(homeResp.headers["Content-Security-Policy"])
+            assertTrue(homeCsp.contains("form-action 'self'"), "Expected form-action 'self' on /")
             val html = homeResp.bodyAsText()
             assertTrue(html.contains("HTTP Mode:"), "Expected HTTP warning banner")
             assertTrue(html.contains("ALLOW_UNTRUSTED_WALLETS=true"), "Expected dev banner")
+            val offerLinks = Regex("""href="(openid-credential-offer://[^"]+)"""").findAll(html).toList()
+            assertEquals(2, offerLinks.size, "Expected two Auth Code offer links on /")
+            assertEquals(2, Regex("""<div class="qr"><svg """).findAll(html).count(), "Expected two offer QR SVGs on /")
         } finally {
             app.close()
         }
@@ -894,6 +914,214 @@ class SimpleIssuerTest {
                 setBody(formEncode(mapOf("csrf" to csrf, "record_id" to "AbCdEfGhIjKlMnOp")))
             }
             assertEquals(HttpStatusCode.NotFound, missingRevokeResp.status)
+
+            // 10. GET /authorize rejects mismatched client_id query param and omits CSP form-action.
+            val chClient = Json.parseToJsonElement(client.post("/challenge").bodyAsText())
+                .jsonObject["attestation_challenge"]!!.jsonPrimitive.content
+            val parClient = client.post("/par") {
+                contentType(ContentType.Application.FormUrlEncoded)
+                header("OAuth-Client-Attestation", wallet.walletAttestationJwt(clock.current))
+                header("OAuth-Client-Attestation-PoP", wallet.walletAttestationPopJwt(TEST_BASE_URL, chClient, clock.current))
+                header("DPoP", wallet.dpopJwt("POST", "$TEST_BASE_URL/par", clock.current))
+                setBody(
+                    formEncode(
+                        mapOf(
+                            "client_id" to wallet.clientId,
+                            "response_type" to "code",
+                            "scope" to SampleConfigIds.MDL,
+                            "redirect_uri" to "https://wallet.example.com/cb",
+                            "code_challenge" to pkceChallenge("c".repeat(43)),
+                            "code_challenge_method" to "S256",
+                        )
+                    )
+                )
+            }
+            assertEquals(HttpStatusCode.Created, parClient.status)
+            val clientReqUri = Json.parseToJsonElement(parClient.bodyAsText())
+                .jsonObject["request_uri"]!!.jsonPrimitive.content
+            val mismatchedResp = client.get(
+                "/authorize?request_uri=${URLEncoder.encode(clientReqUri, StandardCharsets.UTF_8)}&client_id=wrong-client"
+            )
+            assertEquals(HttpStatusCode.BadRequest, mismatchedResp.status)
+            val authGetOk = client.get(
+                "/authorize?request_uri=${URLEncoder.encode(clientReqUri, StandardCharsets.UTF_8)}&client_id=${URLEncoder.encode(wallet.clientId, StandardCharsets.UTF_8)}"
+            )
+            assertEquals(HttpStatusCode.OK, authGetOk.status)
+            val authGetCsp = assertNotNull(authGetOk.headers["Content-Security-Policy"])
+            assertFalse(authGetCsp.contains("form-action"), "CSP on GET /authorize must omit form-action")
+            assertTrue(authGetCsp.contains("default-src 'self'"))
+            assertTrue(authGetCsp.contains("frame-ancestors 'none'"))
+            assertTrue(authGetCsp.contains("object-src 'none'"))
+            assertTrue(authGetCsp.contains("base-uri 'self'"))
+            assertEquals("no-store", authGetOk.headers[HttpHeaders.CacheControl])
+            val authPostResp = noRedirectClient.post("/authorize") {
+                contentType(ContentType.Application.FormUrlEncoded)
+                setBody(
+                    formEncode(
+                        mapOf(
+                            "csrf" to extractCsrf(authGetOk.bodyAsText()),
+                            "request_uri" to clientReqUri,
+                            "decision" to "approve",
+                        )
+                    )
+                )
+            }
+            assertEquals(HttpStatusCode.Found, authPostResp.status)
+            val authPostCsp = assertNotNull(authPostResp.headers["Content-Security-Policy"])
+            assertFalse(authPostCsp.contains("form-action"), "CSP on POST /authorize must omit form-action")
+            assertTrue(authPostCsp.contains("default-src 'self'"))
+            assertEquals("no-store", authPostResp.headers[HttpHeaders.CacheControl])
+        } finally {
+            app.close()
+        }
+    }
+
+    @Test
+    fun multipazOpenId4VciClientAuthCodeFlowEndToEnd() = testApplication {
+        ensureBouncyCastleProviderRegistered()
+        val httpsBaseUrl = "https://issuer.example.com"
+        val now = Instant.fromEpochSeconds(kotlin.time.Clock.System.now().epochSeconds)
+        val app = createSimpleIssuerApp(
+            storage = EphemeralStorage(clock = kotlin.time.Clock.System),
+            issuerBaseUrl = httpsBaseUrl,
+            allowUntrustedWallets = true,
+            clock = kotlin.time.Clock.System,
+        )
+        try {
+            externalServices {
+                hosts(httpsBaseUrl) {
+                    configureSimpleIssuer(app)
+                }
+            }
+            val iacaCert = app.iacaKey.certChain.certificates.first()
+            val homeHtml = client.get("$httpsBaseUrl/").bodyAsText()
+            val offerLinks = Regex("""href="(openid-credential-offer://[^"]+)"""").findAll(homeHtml)
+                .map { unescapeHtml(it.groupValues[1]) }
+                .toList()
+            assertEquals(2, offerLinks.size, "Expected mDL and EU PID Auth Code offer links on /")
+
+            val attPriv = Crypto.createEcPrivateKey(EcCurve.P256)
+            val attCert = buildX509Cert(
+                publicKey = attPriv.publicKey,
+                signingKey = AsymmetricKey.anonymous(attPriv, Algorithm.ESP256),
+                serialNumber = ASN1Integer.fromRandom(128),
+                subject = X500Name.fromName("CN=E2E Wallet,O=Test,C=US"),
+                issuer = X500Name.fromName("CN=E2E Wallet,O=Test,C=US"),
+                validFrom = now - 1.days,
+                validUntil = now + 365.days,
+            ) {
+                includeSubjectKeyIdentifier()
+                setKeyUsage(setOf(X509KeyUsage.DIGITAL_SIGNATURE))
+            }
+            val clientAssertionPriv = Crypto.createEcPrivateKey(EcCurve.P256)
+            val walletBackend = OpenID4VCILocalBackend(
+                clientAssertionKey = AsymmetricKey.anonymous(clientAssertionPriv, Algorithm.ESP256),
+                attestationKey = AsymmetricKey.X509CertifiedExplicit(
+                    X509CertChain(listOf(attCert)),
+                    attPriv,
+                    Algorithm.ESP256,
+                ),
+                clientId = "https://wallet.example.com/e2e",
+                walletName = "E2E Test Wallet",
+                walletLink = "https://wallet.example.com",
+            )
+            val clientPreferences = OpenID4VCIClientPreferences(
+                clientId = walletBackend.clientId,
+                redirectUrl = "https://wallet.example.com/cb",
+                locales = listOf("en-US"),
+                signingAlgorithms = listOf(Algorithm.ESP256, Algorithm.ES256),
+            )
+            val secureArea = SoftwareSecureArea.create(EphemeralStorage())
+            val secureAreaProvider = SecureAreaProvider(Dispatchers.Default) { secureArea }
+            val testHttpClient = client
+            val backendEnv = object : BackendEnvironment {
+                override fun <T : Any> getInterface(clazz: KClass<T>): T? =
+                    when (clazz) {
+                        HttpClient::class -> clazz.cast(testHttpClient)
+                        OpenID4VCIBackend::class -> clazz.cast(walletBackend)
+                        OpenID4VCIClientPreferences::class -> clazz.cast(clientPreferences)
+                        SecureAreaProvider::class -> clazz.cast(secureAreaProvider)
+                        else -> null
+                    }
+            }
+            val noRedirectClient = client.config { followRedirects = false }
+
+            withContext(backendEnv) {
+                for ((idx, offerUri) in offerLinks.withIndex()) {
+                    val provClient = OpenID4VCI.createClientFromOffer(offerUri, clientPreferences)
+                    val challenges = provClient.getAuthorizationChallenges()
+                    assertEquals(1, challenges.size)
+                    val oauth = assertIs<AuthorizationChallenge.OAuth>(challenges.first())
+                    assertTrue(
+                        oauth.url.startsWith("$httpsBaseUrl/authorize?"),
+                        "Expected /authorize URL, got ${oauth.url}",
+                    )
+                    val authGet = testHttpClient.get(oauth.url)
+                    assertEquals(HttpStatusCode.OK, authGet.status, authGet.bodyAsText())
+                    val authGetCsp = assertNotNull(authGet.headers["Content-Security-Policy"])
+                    assertFalse(authGetCsp.contains("form-action"), "GET /authorize CSP must omit form-action")
+                    val authHtml = authGet.bodyAsText()
+                    val csrf = extractCsrf(authHtml)
+                    val reqUri = parseQuery(oauth.url).getValue("request_uri")
+
+                    val authPost = noRedirectClient.post("$httpsBaseUrl/authorize") {
+                        contentType(ContentType.Application.FormUrlEncoded)
+                        setBody(
+                            formEncode(
+                                mapOf(
+                                    "csrf" to csrf,
+                                    "request_uri" to reqUri,
+                                    "decision" to "approve",
+                                    "holder_id" to if (idx == 0) "erika" else "max",
+                                )
+                            )
+                        )
+                    }
+                    assertEquals(HttpStatusCode.Found, authPost.status)
+                    val authPostCsp = assertNotNull(authPost.headers["Content-Security-Policy"])
+                    assertFalse(authPostCsp.contains("form-action"), "POST /authorize CSP must omit form-action")
+                    val redirectLocation = assertNotNull(authPost.headers[HttpHeaders.Location])
+                    assertTrue(redirectLocation.startsWith("https://wallet.example.com/cb?"))
+
+                    provClient.authorize(
+                        AuthorizationResponse.OAuth(
+                            id = oauth.id,
+                            parameterizedRedirectUrl = redirectLocation,
+                        )
+                    )
+                    val cNonce = provClient.getKeyBindingChallenge()
+                    assertTrue(cNonce.isNotEmpty())
+                    val keyInfo = secureArea.createKey(alias = null, createKeySettings = CreateKeySettings())
+                    val credentials = provClient.obtainCredentials(
+                        KeyBindingInfo.Attestation(
+                            listOf(CredentialKeyAttestation("cred-$idx", keyInfo.attestation))
+                        )
+                    )
+                    assertEquals(1, credentials.certifications.size)
+                    val rawCred = credentials.certifications.first().issuerData
+                    assertTrue(rawCred.size > 0)
+                    if (idx == 0) {
+                        val issuerSigned = Cbor.decode(rawCred)
+                        val coseSign1 = CoseSign1.fromDataItem(issuerSigned["issuerAuth"])
+                        val dsChain = X509CertChain.fromDataItem(
+                            coseSign1.unprotectedHeaders[CoseNumberLabel(Cose.COSE_LABEL_X5CHAIN)]!!
+                        )
+                        X509CertChain(dsChain.certificates + iacaCert).validate(validateAt = now)
+                        val mso = MobileSecurityObject.fromDataItem(Cbor.decode(coseSign1.payload!!).asTaggedEncodedCbor)
+                        assertIs<RevocationStatus.StatusList>(mso.revocationStatus)
+                    } else {
+                        val sdJwt = SdJwt.fromCompactSerialization(rawCred.toByteArray().decodeToString())
+                        val pidChain = X509CertChain.fromX5c(assertNotNull(sdJwt.jwtHeader["x5c"]))
+                        X509CertChain(pidChain.certificates + iacaCert).validate(validateAt = now)
+                        val claims = sdJwt.verify(pidChain.certificates.first().ecPublicKey)
+                        assertEquals(SampleConfigIds.EU_PID_VCT, claims["vct"]!!.jsonPrimitive.content)
+                    }
+                }
+            }
+
+            val updatedHome = client.get("$httpsBaseUrl/").bodyAsText()
+            assertTrue(updatedHome.contains("Erika Mustermann"))
+            assertTrue(updatedHome.contains("Max Mustermann"))
         } finally {
             app.close()
         }

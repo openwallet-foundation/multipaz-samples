@@ -93,6 +93,13 @@ private const val CONTENT_SECURITY_POLICY =
     "default-src 'self'; img-src 'self' data:; style-src 'self' 'unsafe-inline'; " +
         "frame-ancestors 'none'; object-src 'none'; base-uri 'self'; form-action 'self'"
 
+// /authorize redirects via 302 from a POST form back to the wallet's redirect_uri (cross-origin
+// https:// App Link or custom scheme). CSP3 applies form-action across redirect chains, so omit
+// form-action on /authorize only.
+private const val AUTHORIZE_CONTENT_SECURITY_POLICY =
+    "default-src 'self'; img-src 'self' data:; style-src 'self' 'unsafe-inline'; " +
+        "frame-ancestors 'none'; object-src 'none'; base-uri 'self'"
+
 /**
  * Runtime dependencies assembled for SimpleIssuer (shared between [main] and `SimpleIssuerTest`).
  */
@@ -307,8 +314,11 @@ private val SecurityHeaders = createApplicationPlugin("SimpleIssuerSecurityHeade
         call.response.headers.append("X-Content-Type-Options", "nosniff")
         call.response.headers.append("X-Frame-Options", "DENY")
         call.response.headers.append("Referrer-Policy", "no-referrer")
-        call.response.headers.append("Content-Security-Policy", CONTENT_SECURITY_POLICY)
         val path = call.request.path()
+        call.response.headers.append(
+            "Content-Security-Policy",
+            if (path == "/authorize") AUTHORIZE_CONTENT_SECURITY_POLICY else CONTENT_SECURITY_POLICY,
+        )
         if (path == "/authorize" || path == "/offer" || path == "/revoke") {
             call.response.headers.append(HttpHeaders.CacheControl, "no-store")
             call.response.headers.append(HttpHeaders.Pragma, "no-cache")
@@ -565,8 +575,17 @@ fun Application.configureSimpleIssuer(app: SimpleIssuerApp) {
 
         get("/authorize") {
             val requestUri = call.request.queryParameters["request_uri"].orEmpty()
+            val clientIdParam = call.request.queryParameters["client_id"]
             try {
                 val pending = app.server.getPendingAuthorization(requestUri)
+                if (clientIdParam != null && clientIdParam != pending.session.clientId) {
+                    call.respondText(
+                        renderErrorPage("Authorization Error", "Mismatched client_id for authorization request"),
+                        ContentType.Text.Html,
+                        HttpStatusCode.BadRequest,
+                    )
+                    return@get
+                }
                 call.respondText(
                     renderAuthorizePage(pending, app.issueCsrfToken("authorize:${pending.requestUri}")),
                     ContentType.Text.Html,
