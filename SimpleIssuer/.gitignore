@@ -7,3 +7,4 @@ local.properties
 *.db
 *.db-shm
 *.db-wal
+.tunnel.env

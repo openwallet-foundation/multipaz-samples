@@ -93,7 +93,6 @@ internal fun renderHomePage(
     val isHttp = issuerBaseUrl.startsWith("http://", ignoreCase = true)
     val escBase = escapeHtml(issuerBaseUrl)
     val escCsrf = escapeHtml(csrfToken)
-    val issuerQrSvg = renderQrSvg(issuerBaseUrl, sizePx = 160)
 
     val mdlOfferJson = buildJsonObject {
         put("credential_issuer", issuerBaseUrl)
@@ -107,6 +106,8 @@ internal fun renderHomePage(
     }.toString()
     val mdlOfferLink = "openid-credential-offer://?credential_offer=${urlEncode(mdlOfferJson)}"
     val pidOfferLink = "openid-credential-offer://?credential_offer=${urlEncode(pidOfferJson)}"
+    val mdlOfferQrSvg = renderQrSvg(mdlOfferLink, sizePx = 190)
+    val pidOfferQrSvg = renderQrSvg(pidOfferLink, sizePx = 190)
 
     val offerSectionHtml = if (latestOffer != null) {
         val qr = renderQrSvg(latestOffer.offerUri, sizePx = 220)
@@ -202,20 +203,22 @@ internal fun renderHomePage(
 
   <div class="card">
     <h2>Authorization Code Flow</h2>
+    <p>Scan a QR code or tap a link below to start OpenID4VCI Authorization Code issuance:</p>
     <div class="row">
-      <div class="qr">$issuerQrSvg</div>
-      <div class="col">
-        <p>Add <code>$escBase</code> in a wallet, or scan / tap one of the offers below:</p>
-        <p>
-          <a href="${escapeHtml(mdlOfferLink)}">Issue Mobile Driver's License (mDL)</a><br>
-          <a href="${escapeHtml(pidOfferLink)}">Issue EU Personal ID (SD-JWT VC)</a>
-        </p>
-        <div style="display:flex;gap:12px;margin-top:8px">
-          <img src="/assets/card-mdl.jpg" alt="mDL" width="140" style="border-radius:8px;border:1px solid #d9e2ec">
-          <img src="/assets/card-pid-sd-jwt.jpg" alt="EU PID SD-JWT VC" width="140" style="border-radius:8px;border:1px solid #d9e2ec">
-        </div>
+      <div class="col" style="text-align:center">
+        <p style="margin:0 0 8px"><strong>Mobile Driver's License</strong> <span class="muted">(ISO mdoc)</span></p>
+        <img src="/assets/card-mdl.jpg" alt="mDL" width="140" style="border-radius:8px;border:1px solid #d9e2ec;margin-bottom:8px"><br>
+        <div class="qr">$mdlOfferQrSvg</div>
+        <p style="margin:8px 0 0"><a href="${escapeHtml(mdlOfferLink)}">Open mDL in Wallet</a></p>
+      </div>
+      <div class="col" style="text-align:center">
+        <p style="margin:0 0 8px"><strong>EU Personal ID</strong> <span class="muted">(SD-JWT VC)</span></p>
+        <img src="/assets/card-pid-sd-jwt.jpg" alt="EU PID SD-JWT VC" width="140" style="border-radius:8px;border:1px solid #d9e2ec;margin-bottom:8px"><br>
+        <div class="qr">$pidOfferQrSvg</div>
+        <p style="margin:8px 0 0"><a href="${escapeHtml(pidOfferLink)}">Open EU PID in Wallet</a></p>
       </div>
     </div>
+    <p class="muted" style="margin:12px 0 0">You can also add <code>$escBase</code> manually in wallets that accept an issuer URL directly.</p>
   </div>
 
   <div class="card">

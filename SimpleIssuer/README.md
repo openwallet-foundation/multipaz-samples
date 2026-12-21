@@ -30,7 +30,7 @@ with zero frontend JavaScript build step.
 
 ### With HTTPS on Your Laptop (Recommended for Mobile Wallets)
 
-Multipaz wallets require `https://` for OpenID4VCI endpoints and reject loopback/private IP addresses for display images. Use the helper script (requires [`cloudflared`](https://developers.cloudflare.com/cloudflare-one/connections/connect-networks/downloads/)):
+Multipaz wallets require `https://` for OpenID4VCI endpoints and reject loopback/private IP addresses for display images. Run `./run-with-tunnel.sh` (with no config, it uses a zero-account Cloudflare Quick Tunnel, which assigns a random `*.trycloudflare.com` hostname each run):
 
 ```bash
 ./run-with-tunnel.sh
@@ -41,6 +41,33 @@ To also test an unregistered wallet during development:
 ```bash
 ALLOW_UNTRUSTED_WALLETS=true ./run-with-tunnel.sh
 ```
+
+#### Reusing the Same Hostname Across Restarts
+
+Cloudflare Quick Tunnels always rotate hostnames on restart. To keep a fixed HTTPS hostname every time you run `./run-with-tunnel.sh`, create a gitignored `SimpleIssuer/.tunnel.env` (run `chmod 600 .tunnel.env` if storing a token) or pass the variables on the command line (env vars override `.tunnel.env`).
+
+- **Tailscale Funnel** (permanent `https://<machine>.<tailnet>.ts.net`, requires Tailscale with MagicDNS and Funnel enabled):
+  ```env
+  TUNNEL_PROVIDER=tailscale
+  ```
+- **Cloudflare Named Tunnel** (free with a domain on Cloudflare). One-time setup:
+  ```bash
+  cloudflared tunnel login
+  cloudflared tunnel create simple-issuer
+  cloudflared tunnel route dns simple-issuer issuer.example.com
+  ```
+  Then in `.tunnel.env`:
+  ```env
+  CLOUDFLARE_TUNNEL_NAME=simple-issuer
+  ISSUER_BASE_URL=https://issuer.example.com
+  ```
+  *(Or for a remotely-managed dashboard tunnel, set `CLOUDFLARE_TUNNEL_TOKEN=...` instead of `CLOUDFLARE_TUNNEL_NAME` alongside `ISSUER_BASE_URL`.)*
+- **ngrok static domain**:
+  ```env
+  NGROK_DOMAIN=your-domain.ngrok-free.app
+  ```
+
+`run-with-tunnel.sh` parses only allowlisted keys from `.tunnel.env` (never `source`s it) and stops the background tunnel process cleanly when you exit.
 
 ### Direct Local Run (HTTP)
 
