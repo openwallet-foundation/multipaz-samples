@@ -8,6 +8,7 @@ import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.booleanOrNull
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
 import org.multipaz.cbor.Bstr
@@ -28,6 +29,10 @@ import org.multipaz.crypto.Crypto
 import org.multipaz.crypto.PublicKey
 import org.multipaz.crypto.X509CertChain
 import org.multipaz.documenttype.knowntypes.DrivingLicense
+import org.multipaz.issuer.identifierlist.IdentifierAllocationRequest
+import org.multipaz.issuer.identifierlist.IdentifierListEntry
+import org.multipaz.issuer.identifierlist.IdentifierListService
+import org.multipaz.issuer.identifierlist.IdentifierListStore
 import org.multipaz.issuer.openid4vci.CredentialMintRequest
 import org.multipaz.issuer.openid4vci.CredentialMintResult
 import org.multipaz.issuer.openid4vci.IssuanceSessionStore
@@ -48,7 +53,9 @@ import org.multipaz.sdjwt.SdJwt
 import org.multipaz.storage.Storage
 import org.multipaz.storage.StorageTable
 import org.multipaz.storage.StorageTableSpec
+import org.multipaz.util.fromHex
 import org.multipaz.util.toBase64Url
+import org.multipaz.util.toHex
 import kotlinx.datetime.LocalDate
 import java.util.concurrent.ConcurrentHashMap
 import kotlin.random.Random
@@ -147,8 +154,10 @@ data class IssuedCredentialRecord(
     @SerialName("session_id") val sessionId: String,
     @SerialName("configuration_id") val configurationId: String,
     @SerialName("holder_name") val holderName: String,
-    @SerialName("status_list_id") val statusListId: String,
-    @SerialName("status_list_index") val statusListIndex: Int,
+    @SerialName("status_list_id") val statusListId: String? = null,
+    @SerialName("status_list_index") val statusListIndex: Int? = null,
+    @SerialName("identifier_list_id") val identifierListId: String? = null,
+    @SerialName("identifier_list_identifier_hex") val identifierListIdentifierHex: String? = null,
     @SerialName("issued_at_epoch_seconds") val issuedAtEpochSeconds: Long,
     @SerialName("expires_at_epoch_seconds") val expiresAtEpochSeconds: Long,
     @SerialName("revoked_at_epoch_seconds") val revokedAtEpochSeconds: Long? = null,
@@ -156,15 +165,19 @@ data class IssuedCredentialRecord(
 
 class IssuedRecordNotFoundException(message: String) : NoSuchElementException(message)
 
+class IssuedRecordNotRevocableException(message: String) : IllegalArgumentException(message)
+
 class SessionRevokedDuringMintException(message: String) : IllegalStateException(message)
 
 /**
  * Minimal SQLite-backed store listing issued credentials on `/` and coordinating permanent
- * one-way revocation with `:multipaz-issuer`'s [StatusListStore] and [IssuanceSessionStore].
+ * one-way revocation with `:multipaz-issuer`'s [StatusListStore], [IdentifierListStore], and
+ * [IssuanceSessionStore].
  */
 class IssuedRecordStore private constructor(
     private val table: StorageTable,
     private val statusListStore: StatusListStore,
+    private val identifierListStore: IdentifierListStore,
     private val sessionStore: IssuanceSessionStore,
     private val clock: Clock,
     private val random: Random,
@@ -178,7 +191,26 @@ class IssuedRecordStore private constructor(
     ) = mutex.withLock {
         if (entries.isEmpty()) return@withLock
         if (isSessionRevoked()) {
-            statusListStore.revokeSlots(entries.map { StatusListSlot(it.statusListId, it.statusListIndex) })
+            val statusSlots = entries.mapNotNull { entry ->
+                val listId = entry.statusListId
+                val index = entry.statusListIndex
+                if (listId != null && index != null) StatusListSlot(listId, index) else null
+            }
+            if (statusSlots.isNotEmpty()) {
+                statusListStore.revokeSlots(statusSlots)
+            }
+            val idEntries = entries.mapNotNull { entry ->
+                val listId = entry.identifierListId
+                val hex = entry.identifierListIdentifierHex
+                if (listId != null && !hex.isNullOrBlank()) {
+                    IdentifierListEntry(listId, hex.fromHex())
+                } else {
+                    null
+                }
+            }
+            if (idEntries.isNotEmpty()) {
+                identifierListStore.revokeIdentifiers(idEntries)
+            }
             throw SessionRevokedDuringMintException("Issuance session was revoked or missing while minting")
         }
         for (entry in entries) {
@@ -196,16 +228,44 @@ class IssuedRecordStore private constructor(
 
     suspend fun revoke(recordId: String): IssuedCredentialRecord {
         val sessionId = mutex.withLock {
-            records[recordId]?.sessionId ?: throw IssuedRecordNotFoundException("Record '$recordId' not found")
+            val current = records[recordId] ?: throw IssuedRecordNotFoundException("Record '$recordId' not found")
+            val hasStatus = current.statusListId != null && current.statusListIndex != null
+            val hasId = current.identifierListId != null && !current.identifierListIdentifierHex.isNullOrBlank()
+            if (!hasStatus && !hasId) {
+                throw IssuedRecordNotRevocableException(
+                    "Record '$recordId' was issued without a revocation list and cannot be revoked individually"
+                )
+            }
+            current.sessionId
         }
         // Revoke session first to close the mint-vs-revoke race window.
         sessionStore.revokeSession(sessionId)
         return mutex.withLock {
             val current = records[recordId] ?: throw IssuedRecordNotFoundException("Record '$recordId' not found")
+            val statusSlot = if (current.statusListId != null && current.statusListIndex != null) {
+                StatusListSlot(current.statusListId, current.statusListIndex)
+            } else {
+                null
+            }
+            val idEntry = if (current.identifierListId != null && !current.identifierListIdentifierHex.isNullOrBlank()) {
+                IdentifierListEntry(current.identifierListId, current.identifierListIdentifierHex.fromHex())
+            } else {
+                null
+            }
+            if (statusSlot == null && idEntry == null) {
+                throw IssuedRecordNotRevocableException(
+                    "Record '$recordId' was issued without a revocation list and cannot be revoked individually"
+                )
+            }
             if (current.revokedAtEpochSeconds != null) {
                 return@withLock current
             }
-            statusListStore.revokeSlots(listOf(StatusListSlot(current.statusListId, current.statusListIndex)))
+            if (statusSlot != null) {
+                statusListStore.revokeSlots(listOf(statusSlot))
+            }
+            if (idEntry != null) {
+                identifierListStore.revokeIdentifiers(listOf(idEntry))
+            }
             val updated = current.copy(revokedAtEpochSeconds = clock.now().epochSeconds)
             val bytes = ByteString(json.encodeToString(IssuedCredentialRecord.serializer(), updated).encodeToByteArray())
             table.update(key = updated.id, data = bytes)
@@ -228,6 +288,7 @@ class IssuedRecordStore private constructor(
         suspend fun create(
             storage: Storage,
             statusListStore: StatusListStore,
+            identifierListStore: IdentifierListStore,
             sessionStore: IssuanceSessionStore,
             tableName: String = "sample_issued_credentials",
             clock: Clock = Clock.System,
@@ -248,6 +309,7 @@ class IssuedRecordStore private constructor(
             return IssuedRecordStore(
                 table = table,
                 statusListStore = statusListStore,
+                identifierListStore = identifierListStore,
                 sessionStore = sessionStore,
                 clock = clock,
                 random = random,
@@ -259,13 +321,16 @@ class IssuedRecordStore private constructor(
 
 /**
  * Mints key-bound ISO mDL (`org.iso.18013.5.1.mDL`, legacy ES256 `-7` COSE algorithm) and
- * EU PID SD-JWT VC (`urn:eudi:pid:1`) credentials with IETF Token Status List references.
+ * EU PID SD-JWT VC (`urn:eudi:pid:1`) credentials with configurable ISO Identifier List and/or
+ * IETF Token Status List revocation references.
  */
 class SampleCredentialMinter(
     private val issuerBaseUrl: String,
     private val dsSigningKey: AsymmetricKey.X509CertifiedExplicit,
     private val statusListStore: StatusListStore,
     private val statusListService: StatusListService,
+    private val identifierListStore: IdentifierListStore,
+    private val identifierListService: IdentifierListService,
     private val issuedRecordStore: IssuedRecordStore,
     private val sessionStore: IssuanceSessionStore,
 ) : OpenId4VciCredentialMinter {
@@ -290,30 +355,70 @@ class SampleCredentialMinter(
         val validUntil = now + 30.days
 
         val format = request.configuration.format
+        val isMdoc = format is CredentialFormat.Mdoc
+        val useStatusList = (appData?.get("use_status_list") as? JsonPrimitive)?.booleanOrNull ?: !isMdoc
+        val useIdentifierList = (appData?.get("use_identifier_list") as? JsonPrimitive)?.booleanOrNull ?: isMdoc
+        if (!isMdoc && useIdentifierList) {
+            throw OpenId4VciException(
+                400,
+                "invalid_request",
+                "Identifier list revocation is only supported for ISO mdoc credentials",
+            )
+        }
+
         val tokenFormat = when (format) {
             is CredentialFormat.Mdoc -> StatusListTokenFormat.CWT
             is CredentialFormat.SdJwt -> StatusListTokenFormat.JWT
         }
-        val slots = statusListStore.allocateSlots(
-            request.authenticationKeys.map {
-                StatusSlotAllocationRequest(
-                    groupKey = SampleConfigIds.STATUS_GROUP_DEFAULT,
-                    defaultFormat = tokenFormat,
-                )
-            }
-        )
+        val statusSlots = if (useStatusList) {
+            statusListStore.allocateSlots(
+                request.authenticationKeys.map {
+                    StatusSlotAllocationRequest(
+                        groupKey = SampleConfigIds.STATUS_GROUP_DEFAULT,
+                        defaultFormat = tokenFormat,
+                    )
+                }
+            )
+        } else {
+            List(request.authenticationKeys.size) { null }
+        }
+        val idEntries = if (useIdentifierList && isMdoc) {
+            identifierListStore.allocateIdentifiers(
+                request.authenticationKeys.map {
+                    IdentifierAllocationRequest(groupKey = SampleConfigIds.STATUS_GROUP_DEFAULT)
+                }
+            )
+        } else {
+            List(request.authenticationKeys.size) { null }
+        }
 
         val credentials = mutableListOf<String>()
         val records = mutableListOf<IssuedCredentialRecord>()
         for (i in request.authenticationKeys.indices) {
             val authKey = request.authenticationKeys[i]
                 ?: throw OpenId4VciException(400, "invalid_proof", "Holder key binding is required")
-            val slot = slots[i]
-            val revocationStatus = RevocationStatus.StatusList(
-                idx = slot.index,
-                uri = statusListService.statusListUri(slot.listId),
-                certificate = null,
-            )
+            val statusSlot = statusSlots[i]
+            val idEntry = idEntries[i]
+            val statusRef = statusSlot?.let {
+                RevocationStatus.StatusList(
+                    idx = it.index,
+                    uri = statusListService.statusListUri(it.listId),
+                    certificate = null,
+                )
+            }
+            val idRef = idEntry?.let {
+                RevocationStatus.IdentifierList(
+                    id = it.identifier,
+                    uri = identifierListService.identifierListUri(it.listId),
+                    certificate = null,
+                )
+            }
+            val revocationStatus: RevocationStatus? = when {
+                statusRef != null && idRef != null -> RevocationStatus.Combined(statusRef, idRef)
+                statusRef != null -> statusRef
+                idRef != null -> idRef
+                else -> null
+            }
             val encoded = when (format) {
                 is CredentialFormat.Mdoc -> mintMdl(
                     holder = holder,
@@ -343,8 +448,10 @@ class SampleCredentialMinter(
                     sessionId = request.session.id,
                     configurationId = request.configuration.configurationId,
                     holderName = "$givenName $familyName",
-                    statusListId = slot.listId,
-                    statusListIndex = slot.index,
+                    statusListId = statusSlot?.listId,
+                    statusListIndex = statusSlot?.index,
+                    identifierListId = idEntry?.listId,
+                    identifierListIdentifierHex = idEntry?.identifier?.toHex(),
                     issuedAtEpochSeconds = now.epochSeconds,
                     expiresAtEpochSeconds = validUntil.epochSeconds,
                 )
@@ -371,7 +478,7 @@ class SampleCredentialMinter(
         authKey: PublicKey,
         now: Instant,
         validUntil: Instant,
-        revocationStatus: RevocationStatus,
+        revocationStatus: RevocationStatus?,
     ): String {
         val docNumber = "UT-${holder.id.uppercase()}-${now.epochSeconds % 100000}"
         val issuerNamespaces: IssuerNamespaces = buildIssuerNamespaces {
@@ -443,7 +550,7 @@ class SampleCredentialMinter(
         authKey: PublicKey,
         now: Instant,
         validUntil: Instant,
-        revocationStatus: RevocationStatus,
+        revocationStatus: RevocationStatus?,
     ): String {
         val sdClaims = buildJsonObject {
             put("family_name", familyName)
@@ -465,7 +572,9 @@ class SampleCredentialMinter(
             put("iat", now.epochSeconds)
             put("nbf", now.epochSeconds)
             put("exp", validUntil.epochSeconds)
-            put("status", revocationStatus.toJson())
+            if (revocationStatus != null) {
+                put("status", revocationStatus.toJson())
+            }
         }
         val sdJwt = SdJwt.create(
             issuerKey = dsSigningKey,
