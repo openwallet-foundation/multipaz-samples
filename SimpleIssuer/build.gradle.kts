@@ -20,6 +20,11 @@ application {
     mainClass.set("org.multipaz.samples.simpleissuer.MainKt")
 }
 
+// Because we may use Multipaz as a SNAPSHOT, check for newer SNAPSHOT artifacts regularly.
+configurations.all {
+    resolutionStrategy.cacheChangingModulesFor(10, "minutes")
+}
+
 dependencies {
     implementation(libs.multipaz)
     implementation(libs.multipaz.doctypes)
