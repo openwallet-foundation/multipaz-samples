@@ -11,6 +11,7 @@ import kotlinx.serialization.json.putJsonArray
 import kotlinx.serialization.json.putJsonObject
 import org.multipaz.issuer.openid4vci.PendingAuthorization
 import org.multipaz.issuer.openid4vci.PreAuthorizedOfferResult
+import org.multipaz.provisioning.CredentialFormat
 import java.net.URLEncoder
 import java.nio.charset.StandardCharsets
 import java.time.Instant
@@ -143,22 +144,44 @@ internal fun renderHomePage(
             } else {
                 """<span class="badge badge-valid">Valid</span>"""
             }
-            val action = if (r.revokedAtEpochSeconds == null) {
-                """
-                <form method="post" action="/revoke" style="margin:0">
-                  <input type="hidden" name="csrf" value="$escCsrf">
-                  <input type="hidden" name="record_id" value="${escapeHtml(r.id)}">
-                  <button type="submit" class="danger">Revoke</button>
-                </form>
-                """.trimIndent()
-            } else {
-                """<span class="muted">${escapeHtml(formatEpoch(r.revokedAtEpochSeconds))}</span>"""
+            val hasStatus = r.statusListId != null && r.statusListIndex != null
+            val hasId = r.identifierListId != null && !r.identifierListIdentifierHex.isNullOrBlank()
+            val isRevocable = hasStatus || hasId
+            val revCell = buildString {
+                if (hasStatus) {
+                    append("""<div><code>${escapeHtml(r.statusListId)}#${r.statusListIndex}</code></div>""")
+                }
+                if (hasId) {
+                    val hex = r.identifierListIdentifierHex
+                    val shortHex = if (hex.length > 12) "${hex.take(12)}…" else hex
+                    append("""<div><code>${escapeHtml(r.identifierListId)} (${escapeHtml(shortHex)})</code></div>""")
+                }
+                if (!isRevocable) {
+                    append("""<span class="muted">None</span>""")
+                }
+            }
+            val action = when {
+                r.revokedAtEpochSeconds != null -> {
+                    """<span class="muted">${escapeHtml(formatEpoch(r.revokedAtEpochSeconds))}</span>"""
+                }
+                !isRevocable -> {
+                    """<span class="muted">Unrevocable</span>"""
+                }
+                else -> {
+                    """
+                    <form method="post" action="/revoke" style="margin:0">
+                      <input type="hidden" name="csrf" value="$escCsrf">
+                      <input type="hidden" name="record_id" value="${escapeHtml(r.id)}">
+                      <button type="submit" class="danger">Revoke</button>
+                    </form>
+                    """.trimIndent()
+                }
             }
             """
             <tr>
               <td><code>${escapeHtml(r.configurationId)}</code></td>
               <td>${escapeHtml(r.holderName)}</td>
-              <td><code>${escapeHtml(r.statusListId)}#${r.statusListIndex}</code></td>
+              <td>$revCell</td>
               <td>${escapeHtml(formatEpoch(r.issuedAtEpochSeconds))}</td>
               <td>$badge</td>
               <td>$action</td>
@@ -184,7 +207,7 @@ internal fun renderHomePage(
     <img src="/assets/logo.png" alt="Multipaz" width="40" height="40">
     <div>
       <h1 style="margin:0;font-size:1.5rem">Multipaz SimpleIssuer</h1>
-      <div class="muted">Minimal OpenID4VCI 1.0 + Token Status List sample powered by <code>:multipaz-issuer</code></div>
+      <div class="muted">Minimal OpenID4VCI 1.0 + Identifier List &amp; Token Status List sample powered by <code>:multipaz-issuer</code></div>
     </div>
   </div>
   ${if (isHttp) """<div class="banner banner-warn"><strong>HTTP Mode:</strong> Multipaz wallets require <code>https://</code> for OpenID4VCI and reject loopback/private URLs for images. Run <code>./run-with-tunnel.sh</code> on your laptop to expose this server over a temporary HTTPS tunnel.</div>""" else ""}
@@ -237,20 +260,33 @@ internal fun renderHomePage(
       <label style="font-weight:400">
         <input type="checkbox" name="require_pin" value="1"> Require 4-digit PIN (<code>tx_code</code>)
       </label>
+      <input type="hidden" name="revocation_options_submitted" value="1">
+      <div style="margin-top:10px">
+        <div style="font-weight:600;font-size:0.9rem">Revocation Lists</div>
+        <label style="font-weight:400;margin-top:6px">
+          <input id="use_identifier_list" type="checkbox" name="use_identifier_list" value="1" checked>
+          ISO Identifier List (<code>identifier_list</code>, ISO mdoc only)
+        </label>
+        <label style="font-weight:400;margin-top:6px">
+          <input id="use_status_list" type="checkbox" name="use_status_list" value="1">
+          Token Status List (<code>status_list</code>)
+        </label>
+      </div>
       <button type="submit">Create Credential Offer</button>
     </form>
+    <script src="/assets/offer-form.js" defer></script>
     $offerSectionHtml
   </div>
 
   <div class="card">
     <h2>Issued Credentials &amp; Revocation</h2>
-    <p class="muted">Revoking flips the credential's bit in the signed IETF Token Status List and revokes the backing issuance session.</p>
+    <p class="muted">Revoking updates the credential's entry in the signed ISO Identifier List and/or IETF Token Status List and revokes the backing issuance session.</p>
     <table>
       <thead>
         <tr>
           <th>Type</th>
           <th>Holder</th>
-          <th>Status List Slot</th>
+          <th>Revocation Lists</th>
           <th>Issued (UTC)</th>
           <th>Status</th>
           <th>Action</th>
@@ -270,9 +306,13 @@ internal fun renderAuthorizePage(
     pending: PendingAuthorization,
     csrfToken: String,
 ): String {
+    val isMdoc = pending.configuration.format is CredentialFormat.Mdoc
     val holderOptions = DEMO_HOLDERS.joinToString("\n") { h ->
         """<option value="${escapeHtml(h.id)}">${escapeHtml(h.displayName)} (${h.birthDate})</option>"""
     }
+    val idListAttrs = if (isMdoc) "checked" else "disabled"
+    val statusListAttrs = if (!isMdoc) "checked" else ""
+    val idListSuffix = if (isMdoc) "" else " &mdash; ISO mdoc only"
     return """<!doctype html>
 <html lang="en">
 <head>
@@ -299,6 +339,18 @@ internal fun renderAuthorizePage(
       <input id="given_name" type="text" name="given_name" maxlength="80" placeholder="Leave blank for holder default">
       <label for="family_name">Override Family Name (optional)</label>
       <input id="family_name" type="text" name="family_name" maxlength="80" placeholder="Leave blank for holder default">
+      <input type="hidden" name="revocation_options_submitted" value="1">
+      <div style="margin-top:10px">
+        <div style="font-weight:600;font-size:0.9rem">Revocation Lists</div>
+        <label style="font-weight:400;margin-top:6px">
+          <input type="checkbox" name="use_identifier_list" value="1" $idListAttrs>
+          ISO Identifier List (<code>identifier_list</code>)$idListSuffix
+        </label>
+        <label style="font-weight:400;margin-top:6px">
+          <input type="checkbox" name="use_status_list" value="1" $statusListAttrs>
+          Token Status List (<code>status_list</code>)
+        </label>
+      </div>
       <div style="margin-top:16px">
         <button type="submit" name="decision" value="approve">Approve</button>
         <button type="submit" name="decision" value="deny" class="secondary">Deny</button>

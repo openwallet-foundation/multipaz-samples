@@ -46,6 +46,18 @@ import org.multipaz.issuer.openid4vci.OpenId4VciException
 import org.multipaz.issuer.openid4vci.OpenId4VciServer
 import org.multipaz.issuer.openid4vci.ProofPolicy
 import org.multipaz.mdoc.mso.MobileSecurityObject
+import io.ktor.client.engine.HttpClientEngineBase
+import io.ktor.client.engine.HttpClientEngineCapability
+import io.ktor.client.engine.HttpClientEngineConfig
+import io.ktor.client.engine.callContext
+import io.ktor.client.plugins.HttpTimeoutCapability
+import io.ktor.client.request.HttpRequestData
+import io.ktor.client.request.HttpResponseData
+import io.ktor.http.HttpProtocolVersion
+import io.ktor.http.headersOf
+import io.ktor.util.date.GMTDate
+import io.ktor.utils.io.ByteReadChannel
+import io.ktor.utils.io.InternalAPI
 import org.multipaz.provisioning.AuthorizationChallenge
 import org.multipaz.provisioning.AuthorizationResponse
 import org.multipaz.provisioning.CredentialKeyAttestation
@@ -54,7 +66,10 @@ import org.multipaz.provisioning.openid4vci.OpenID4VCI
 import org.multipaz.provisioning.openid4vci.OpenID4VCIBackend
 import org.multipaz.provisioning.openid4vci.OpenID4VCIClientPreferences
 import org.multipaz.provisioning.openid4vci.OpenID4VCILocalBackend
+import org.multipaz.revocation.CachingRevocationChecker
 import org.multipaz.revocation.CompressedStatusList
+import org.multipaz.revocation.IdentifierList
+import org.multipaz.revocation.RevocationCheckState
 import org.multipaz.revocation.RevocationStatus
 import org.multipaz.rpc.backend.BackendEnvironment
 import org.multipaz.sdjwt.SdJwt
@@ -77,6 +92,7 @@ import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
 import kotlin.test.assertIs
 import kotlin.test.assertNotNull
+import kotlin.test.assertNull
 import kotlin.test.assertTrue
 import kotlin.time.Clock
 import kotlin.time.Duration.Companion.days
@@ -259,6 +275,8 @@ private suspend fun issueAuthCodeTokens(
     scope: String,
     givenNameOverride: String? = null,
     familyNameOverride: String? = null,
+    useStatusList: Boolean? = null,
+    useIdentifierList: Boolean? = null,
 ): Pair<String, String> {
     val chResp = client.post("/challenge")
     assertEquals(HttpStatusCode.OK, chResp.status)
@@ -303,6 +321,11 @@ private suspend fun issueAuthCodeTokens(
         put("holder_id", "erika")
         if (givenNameOverride != null) put("given_name", givenNameOverride)
         if (familyNameOverride != null) put("family_name", familyNameOverride)
+        if (useStatusList != null || useIdentifierList != null) {
+            put("revocation_options_submitted", "1")
+            if (useStatusList == true) put("use_status_list", "1")
+            if (useIdentifierList == true) put("use_identifier_list", "1")
+        }
     }
     val noRedirectClient = client.config { followRedirects = false }
     val authPost = noRedirectClient.post("/authorize") {
@@ -415,6 +438,11 @@ class SimpleIssuerTest {
             assertEquals(ContentType.Image.PNG, logoResp.contentType()?.withoutParameters())
             assertTrue(logoResp.bodyAsBytes().isNotEmpty())
 
+            val offerJsResp = client.get("/assets/offer-form.js")
+            assertEquals(HttpStatusCode.OK, offerJsResp.status)
+            assertEquals(ContentType.Application.JavaScript, offerJsResp.contentType()?.withoutParameters())
+            assertTrue(offerJsResp.bodyAsText().contains("syncRevocationDefaults"))
+
             assertEquals(HttpStatusCode.NotFound, client.get("/assets/secret.txt").status)
             assertEquals(HttpStatusCode.NotFound, client.get("/assets/..%2Ftrusted_wallets.json").status)
 
@@ -468,8 +496,9 @@ class SimpleIssuerTest {
                 signatureAlgorithm = Algorithm.fromCoseAlgorithmIdentifier(algId),
             )
             val mso = MobileSecurityObject.fromDataItem(Cbor.decode(coseSign1.payload!!).asTaggedEncodedCbor)
-            val mdlStatus = assertIs<RevocationStatus.StatusList>(mso.revocationStatus)
-            assertTrue(mdlStatus.uri.startsWith("$TEST_BASE_URL/status-list/"))
+            // Default ISO mDL revocation uses Identifier List only.
+            val mdlStatus = assertIs<RevocationStatus.IdentifierList>(mso.revocationStatus)
+            assertTrue(mdlStatus.uri.startsWith("$TEST_BASE_URL/identifier-list/"))
 
             // 2. EU PID SD-JWT VC (with Token Status List reference).
             val (pidToken, _) = issueAuthCodeTokens(client, wallet, clock, SampleConfigIds.EU_PID_SDJWT)
@@ -567,15 +596,26 @@ class SimpleIssuerTest {
         try {
             application { configureSimpleIssuer(app) }
             val iacaCert = app.iacaKey.certChain.certificates.first()
-            val (accessToken, refreshToken) = issueAuthCodeTokens(client, wallet, clock, SampleConfigIds.MDL)
+            // Request both Status List and Identifier List explicitly so this test exercises both.
+            val (accessToken, refreshToken) = issueAuthCodeTokens(
+                client,
+                wallet,
+                clock,
+                SampleConfigIds.MDL,
+                useStatusList = true,
+                useIdentifierList = true,
+            )
             val mdlB64 = fetchCredential(client, wallet, clock, accessToken, SampleConfigIds.MDL)
             val issuerSigned = Cbor.decode(mdlB64.fromBase64Url())
             val coseSign1 = CoseSign1.fromDataItem(issuerSigned["issuerAuth"])
             val mso = MobileSecurityObject.fromDataItem(Cbor.decode(coseSign1.payload!!).asTaggedEncodedCbor)
-            val status = assertIs<RevocationStatus.StatusList>(mso.revocationStatus)
+            val combined = assertIs<RevocationStatus.Combined>(mso.revocationStatus)
+            val status = combined.statusList
+            val idStatus = combined.identifierList
             val listPath = URI(status.uri).rawPath
+            val idListPath = URI(idStatus.uri).rawPath
 
-            // Before revocation: bit == 0 (CWT signed under IACA).
+            // Before revocation: status bit == 0 and identifier absent.
             val beforeResp = client.get(listPath)
             assertEquals(HttpStatusCode.OK, beforeResp.status)
             val beforeList = CompressedStatusList.fromCwt(
@@ -584,6 +624,36 @@ class SimpleIssuerTest {
                 atTime = clock.current,
             )
             assertEquals(0, beforeList.decompress()[status.idx])
+
+            val beforeIdResp = client.get(idListPath)
+            assertEquals(HttpStatusCode.OK, beforeIdResp.status)
+            assertEquals("application/identifierlist+cwt", beforeIdResp.contentType()?.withoutParameters()?.toString())
+            val beforeIdList = IdentifierList.fromCwt(
+                ByteString(beforeIdResp.bodyAsBytes()),
+                trustedRootCert = iacaCert,
+                atTime = clock.current,
+            )
+            assertFalse(beforeIdList.contains(idStatus.id))
+
+            // Unified aggregation manifest contains both status-list and identifier-list URIs.
+            val aggResp = client.get("/status-list/aggregation/default")
+            assertEquals(HttpStatusCode.OK, aggResp.status)
+            val aggUris = Json.parseToJsonElement(aggResp.bodyAsText()).jsonObject["status_lists"]!!.jsonArray
+                .map { it.jsonPrimitive.content }
+            assertTrue(status.uri in aggUris, "Expected status list URI in unified aggregation manifest: $aggUris")
+            assertTrue(idStatus.uri in aggUris, "Expected identifier list URI in unified aggregation manifest: $aggUris")
+            val idAggResp = client.get("/identifier-list/aggregation/default")
+            assertEquals(HttpStatusCode.OK, idAggResp.status)
+            assertTrue(idAggResp.bodyAsText().contains(idStatus.uri))
+
+            val checker = createBridgeChecker(client)
+            val beforeCheck = checker.check(
+                revocationStatus = combined,
+                issuerCert = iacaCert,
+                onlyTrusted = true,
+                atTime = clock.current,
+            )
+            assertEquals(RevocationCheckState.VALID, beforeCheck.state)
 
             // Revoke via POST /revoke using record_id and CSRF scraped from /.
             val homeHtml = client.get("/").bodyAsText()
@@ -596,7 +666,7 @@ class SimpleIssuerTest {
             assertEquals(HttpStatusCode.OK, revokeResp.status)
             assertTrue(revokeResp.bodyAsText().contains("Revoked"))
 
-            // After revocation: bit == 1 (still valid signature chaining to IACA).
+            // After revocation: status bit == 1 and identifier present in CWT.
             val afterResp = client.get(listPath)
             assertEquals(HttpStatusCode.OK, afterResp.status)
             val afterList = CompressedStatusList.fromCwt(
@@ -605,6 +675,28 @@ class SimpleIssuerTest {
                 atTime = clock.current,
             )
             assertEquals(1, afterList.decompress()[status.idx])
+
+            val afterIdResp = client.get(idListPath)
+            assertEquals(HttpStatusCode.OK, afterIdResp.status)
+            val afterIdList = IdentifierList.fromCwt(
+                ByteString(afterIdResp.bodyAsBytes()),
+                trustedRootCert = iacaCert,
+                atTime = clock.current,
+            )
+            assertTrue(afterIdList.contains(idStatus.id))
+
+            val afterCheck = checker.check(
+                revocationStatus = combined,
+                issuerCert = iacaCert,
+                onlyTrusted = true,
+                atTime = clock.current,
+                bypassCache = false,
+            )
+            assertEquals(RevocationCheckState.INVALID, afterCheck.state)
+            assertEquals(
+                RevocationCheckState.INVALID,
+                checker.check(idStatus, iacaCert, onlyTrusted = true, atTime = clock.current, bypassCache = false).state,
+            )
 
             // JWT negotiation also serves bit == 1 chaining to IACA.
             val afterJwtResp = client.get(listPath) {
@@ -1108,7 +1200,7 @@ class SimpleIssuerTest {
                         )
                         X509CertChain(dsChain.certificates + iacaCert).validate(validateAt = now)
                         val mso = MobileSecurityObject.fromDataItem(Cbor.decode(coseSign1.payload!!).asTaggedEncodedCbor)
-                        assertIs<RevocationStatus.StatusList>(mso.revocationStatus)
+                        assertIs<RevocationStatus.IdentifierList>(mso.revocationStatus)
                     } else {
                         val sdJwt = SdJwt.fromCompactSerialization(rawCred.toByteArray().decodeToString())
                         val pidChain = X509CertChain.fromX5c(assertNotNull(sdJwt.jwtHeader["x5c"]))
@@ -1168,6 +1260,8 @@ class SimpleIssuerTest {
                 dsSigningKey = app.dsKey,
                 statusListStore = app.statusListStore,
                 statusListService = app.statusListService,
+                identifierListStore = app.identifierListStore,
+                identifierListService = app.identifierListService,
                 issuedRecordStore = app.issuedRecordStore,
                 sessionStore = app.sessionStore,
             )
@@ -1175,6 +1269,11 @@ class SimpleIssuerTest {
                 .first { it.configurationId == SampleConfigIds.MDL }
             val holderKey = Crypto.createEcPrivateKey(EcCurve.P256)
             val iacaCert = app.iacaKey.certChain.certificates.first()
+            val bothAppData = buildJsonObject {
+                put("holder_id", "erika")
+                put("use_status_list", true)
+                put("use_identifier_list", true)
+            }
 
             // 1. Missing session (never stored or evicted/expired concurrently during minting).
             val missingSession = IssuanceSession(
@@ -1182,6 +1281,7 @@ class SimpleIssuerTest {
                 flowType = IssuanceSession.FLOW_AUTH_CODE,
                 configurationId = SampleConfigIds.MDL,
                 scope = SampleConfigIds.MDL,
+                applicationData = bothAppData,
                 expiresAtEpochSeconds = (clock.current + 1.hours).epochSeconds,
             )
             val missingErr = assertFailsWith<OpenId4VciException> {
@@ -1209,6 +1309,7 @@ class SimpleIssuerTest {
                     flowType = IssuanceSession.FLOW_AUTH_CODE,
                     configurationId = SampleConfigIds.MDL,
                     scope = SampleConfigIds.MDL,
+                    applicationData = bothAppData,
                     expiresAtEpochSeconds = (clock.current + 1.hours).epochSeconds,
                 )
             }
@@ -1247,6 +1348,218 @@ class SimpleIssuerTest {
             for (idx in snap.revokedIndices) {
                 assertEquals(1, bits[idx], "Expected rolled-back slot $idx to be revoked")
             }
+
+            // Both allocated identifier-list entries must also have been revoked on rollback.
+            val idListIds = app.identifierListStore.listIdentifierListIdsForGroup(SampleConfigIds.STATUS_GROUP_DEFAULT)
+            assertEquals(1, idListIds.size)
+            val idSnap = assertNotNull(app.identifierListStore.getIdentifierListSnapshot(idListIds.first()))
+            assertEquals(2, idSnap.revokedIdentifiers.size)
+            val idResp = client.get("/identifier-list/${idListIds.first()}")
+            assertEquals(HttpStatusCode.OK, idResp.status)
+            val revokedList = IdentifierList.fromCwt(
+                ByteString(idResp.bodyAsBytes()),
+                trustedRootCert = iacaCert,
+                atTime = clock.current,
+            )
+            for (revId in idSnap.revokedIdentifiers) {
+                assertTrue(revokedList.contains(revId), "Expected rolled-back identifier to be revoked")
+            }
+        } finally {
+            app.close()
+        }
+    }
+
+    @OptIn(InternalAPI::class)
+    private fun createBridgeChecker(serverClient: HttpClient): CachingRevocationChecker {
+        val engine = object : HttpClientEngineBase("simple-issuer-bridge") {
+            override val config: HttpClientEngineConfig = HttpClientEngineConfig()
+            override val supportedCapabilities: Set<HttpClientEngineCapability<*>> = setOf(HttpTimeoutCapability)
+
+            override suspend fun execute(data: HttpRequestData): HttpResponseData {
+                val context = callContext()
+                val path = URI(data.url.toString()).rawPath
+                val resp = serverClient.get(path) {
+                    data.headers[HttpHeaders.Accept]?.let { header(HttpHeaders.Accept, it) }
+                    data.headers[HttpHeaders.IfNoneMatch]?.let { header(HttpHeaders.IfNoneMatch, it) }
+                }
+                val headerMap = mutableListOf<Pair<String, List<String>>>()
+                resp.headers[HttpHeaders.ContentType]?.let { headerMap.add(HttpHeaders.ContentType to listOf(it)) }
+                resp.headers[HttpHeaders.ETag]?.let { headerMap.add(HttpHeaders.ETag to listOf(it)) }
+                resp.headers[HttpHeaders.LastModified]?.let { headerMap.add(HttpHeaders.LastModified to listOf(it)) }
+                val bodyBytes = resp.bodyAsBytes()
+                return HttpResponseData(
+                    statusCode = resp.status,
+                    requestTime = GMTDate(),
+                    headers = headersOf(*headerMap.toTypedArray()),
+                    version = HttpProtocolVersion.HTTP_1_1,
+                    body = if (bodyBytes.isEmpty()) ByteReadChannel.Empty else ByteReadChannel(bodyBytes),
+                    callContext = context,
+                )
+            }
+        }
+        return CachingRevocationChecker(
+            storage = EphemeralStorage(),
+            httpClient = HttpClient(engine),
+        )
+    }
+
+    @Test
+    fun revocationOptionsModesAndValidationOnOfferAndAuthorize() = testApplication {
+        ensureBouncyCastleProviderRegistered()
+        val clock = FixedTestClock(Instant.fromEpochSeconds(1_760_000_000L))
+        val wallet = createFakeWallet("modeswallet", clock.current)
+        val app = createSimpleIssuerApp(
+            storage = EphemeralStorage(clock = clock),
+            issuerBaseUrl = TEST_BASE_URL,
+            allowUntrustedWallets = true,
+            clock = clock,
+        )
+        try {
+            application { configureSimpleIssuer(app) }
+            val iacaCert = app.iacaKey.certChain.certificates.first()
+            val checker = createBridgeChecker(client)
+            val homeCsrf = extractCsrf(client.get("/").bodyAsText())
+
+            suspend fun issuePreAuthMdl(useStatus: Boolean, useId: Boolean): RevocationStatus? {
+                val params = buildMap {
+                    put("csrf", homeCsrf)
+                    put("configuration_id", SampleConfigIds.MDL)
+                    put("holder_id", "erika")
+                    put("revocation_options_submitted", "1")
+                    if (useStatus) put("use_status_list", "1")
+                    if (useId) put("use_identifier_list", "1")
+                }
+                val offerResp = client.post("/offer") {
+                    contentType(ContentType.Application.FormUrlEncoded)
+                    setBody(formEncode(params))
+                }
+                assertEquals(HttpStatusCode.OK, offerResp.status)
+                val offerJson = Json.parseToJsonElement(extractOfferJson(offerResp.bodyAsText())).jsonObject
+                val preAuthCode = offerJson["grants"]!!.jsonObject[OpenId4VciServer.PRE_AUTHORIZED_GRANT_TYPE]!!
+                    .jsonObject["pre-authorized_code"]!!.jsonPrimitive.content
+                val ch = Json.parseToJsonElement(client.post("/challenge").bodyAsText())
+                    .jsonObject["attestation_challenge"]!!.jsonPrimitive.content
+                val tokResp = client.post("/token") {
+                    contentType(ContentType.Application.FormUrlEncoded)
+                    header("OAuth-Client-Attestation", wallet.walletAttestationJwt(clock.current))
+                    header("OAuth-Client-Attestation-PoP", wallet.walletAttestationPopJwt(TEST_BASE_URL, ch, clock.current))
+                    header("DPoP", wallet.dpopJwt("POST", "$TEST_BASE_URL/token", clock.current))
+                    setBody(
+                        formEncode(
+                            mapOf(
+                                "grant_type" to OpenId4VciServer.PRE_AUTHORIZED_GRANT_TYPE,
+                                "pre-authorized_code" to preAuthCode,
+                            )
+                        )
+                    )
+                }
+                assertEquals(HttpStatusCode.OK, tokResp.status, tokResp.bodyAsText())
+                val accessToken = Json.parseToJsonElement(tokResp.bodyAsText())
+                    .jsonObject["access_token"]!!.jsonPrimitive.content
+                val mdlB64 = fetchCredential(client, wallet, clock, accessToken, SampleConfigIds.MDL)
+                val issuerSigned = Cbor.decode(mdlB64.fromBase64Url())
+                val coseSign1 = CoseSign1.fromDataItem(issuerSigned["issuerAuth"])
+                return MobileSecurityObject.fromDataItem(Cbor.decode(coseSign1.payload!!).asTaggedEncodedCbor).revocationStatus
+            }
+
+            // 1. NONE mode -> null revocationStatus, table shows None/Unrevocable, POST /revoke returns 400 without revoking session.
+            assertNull(issuePreAuthMdl(useStatus = false, useId = false))
+            val noneRecord = app.issuedRecordStore.listAll().single()
+            assertNull(noneRecord.statusListId)
+            assertNull(noneRecord.identifierListId)
+            val homeWithNone = client.get("/").bodyAsText()
+            assertTrue(homeWithNone.contains("None"))
+            assertTrue(homeWithNone.contains("Unrevocable"))
+            val badRevoke = client.post("/revoke") {
+                contentType(ContentType.Application.FormUrlEncoded)
+                setBody(formEncode(mapOf("csrf" to homeCsrf, "record_id" to noneRecord.id)))
+            }
+            assertEquals(HttpStatusCode.BadRequest, badRevoke.status)
+            assertFalse(assertNotNull(app.sessionStore.getSession(noneRecord.sessionId)).revoked)
+
+            // 2. STATUS_LIST only.
+            assertIs<RevocationStatus.StatusList>(issuePreAuthMdl(useStatus = true, useId = false))
+
+            // 3. IDENTIFIER_LIST only (also verify CachingRevocationChecker transitions VALID -> INVALID on revoke).
+            val idOnly = assertIs<RevocationStatus.IdentifierList>(issuePreAuthMdl(useStatus = false, useId = true))
+            assertEquals(
+                RevocationCheckState.VALID,
+                checker.check(idOnly, iacaCert, onlyTrusted = true, atTime = clock.current).state,
+            )
+            val idRecord = app.issuedRecordStore.listAll().first { it.statusListId == null && it.identifierListId != null }
+            val okRevoke = client.post("/revoke") {
+                contentType(ContentType.Application.FormUrlEncoded)
+                setBody(formEncode(mapOf("csrf" to homeCsrf, "record_id" to idRecord.id)))
+            }
+            assertEquals(HttpStatusCode.OK, okRevoke.status)
+            assertEquals(
+                RevocationCheckState.INVALID,
+                checker.check(idOnly, iacaCert, onlyTrusted = true, atTime = clock.current, bypassCache = false).state,
+            )
+
+            // 4. BOTH (Combined).
+            assertIs<RevocationStatus.Combined>(issuePreAuthMdl(useStatus = true, useId = true))
+
+            // 5. POST /offer rejects use_identifier_list=1 for eu_pid_sdjwt with 400.
+            val badOffer = client.post("/offer") {
+                contentType(ContentType.Application.FormUrlEncoded)
+                setBody(
+                    formEncode(
+                        mapOf(
+                            "csrf" to homeCsrf,
+                            "configuration_id" to SampleConfigIds.EU_PID_SDJWT,
+                            "holder_id" to "erika",
+                            "revocation_options_submitted" to "1",
+                            "use_identifier_list" to "1",
+                        )
+                    )
+                )
+            }
+            assertEquals(HttpStatusCode.BadRequest, badOffer.status)
+
+            // 6. POST /authorize rejects use_identifier_list=1 for eu_pid_sdjwt with 400.
+            val ch = Json.parseToJsonElement(client.post("/challenge").bodyAsText())
+                .jsonObject["attestation_challenge"]!!.jsonPrimitive.content
+            val parResp = client.post("/par") {
+                contentType(ContentType.Application.FormUrlEncoded)
+                header("OAuth-Client-Attestation", wallet.walletAttestationJwt(clock.current))
+                header("OAuth-Client-Attestation-PoP", wallet.walletAttestationPopJwt(TEST_BASE_URL, ch, clock.current))
+                header("DPoP", wallet.dpopJwt("POST", "$TEST_BASE_URL/par", clock.current))
+                setBody(
+                    formEncode(
+                        mapOf(
+                            "client_id" to wallet.clientId,
+                            "response_type" to "code",
+                            "scope" to SampleConfigIds.EU_PID_SDJWT,
+                            "redirect_uri" to "https://wallet.example.com/cb",
+                            "code_challenge" to pkceChallenge("e".repeat(43)),
+                            "code_challenge_method" to "S256",
+                        )
+                    )
+                )
+            }
+            assertEquals(HttpStatusCode.Created, parResp.status)
+            val reqUri = Json.parseToJsonElement(parResp.bodyAsText())
+                .jsonObject["request_uri"]!!.jsonPrimitive.content
+            val authGet = client.get("/authorize?request_uri=${URLEncoder.encode(reqUri, StandardCharsets.UTF_8)}")
+            val authHtml = authGet.bodyAsText()
+            assertTrue(authHtml.contains("ISO mdoc only"), "Expected disabled note on SD-JWT /authorize page")
+            val badAuth = client.post("/authorize") {
+                contentType(ContentType.Application.FormUrlEncoded)
+                setBody(
+                    formEncode(
+                        mapOf(
+                            "csrf" to extractCsrf(authHtml),
+                            "request_uri" to reqUri,
+                            "decision" to "approve",
+                            "holder_id" to "erika",
+                            "revocation_options_submitted" to "1",
+                            "use_identifier_list" to "1",
+                        )
+                    )
+                )
+            }
+            assertEquals(HttpStatusCode.BadRequest, badAuth.status)
         } finally {
             app.close()
         }

@@ -39,8 +39,13 @@ import org.multipaz.crypto.EcCurve
 import org.multipaz.crypto.Pkcs12
 import org.multipaz.crypto.X500Name
 import org.multipaz.crypto.X509CertChain
+import org.multipaz.issuer.identifierlist.IdentifierListService
+import org.multipaz.issuer.identifierlist.IdentifierListSigner
+import org.multipaz.issuer.identifierlist.StorageIdentifierListStore
+import org.multipaz.issuer.ktor.IdentifierListKtorConfig
 import org.multipaz.issuer.ktor.OpenId4VciKtorConfig
 import org.multipaz.issuer.ktor.StatusListKtorConfig
+import org.multipaz.issuer.ktor.configureIdentifierLists
 import org.multipaz.issuer.ktor.configureOpenId4Vci
 import org.multipaz.issuer.ktor.configureStatusLists
 import org.multipaz.issuer.openid4vci.IssuanceSessionStore
@@ -58,6 +63,7 @@ import org.multipaz.issuer.statuslist.StatusListService
 import org.multipaz.issuer.statuslist.StatusListSigner
 import org.multipaz.issuer.statuslist.StorageStatusListStore
 import org.multipaz.mdoc.util.MdocUtil
+import org.multipaz.provisioning.CredentialFormat
 import org.multipaz.storage.Storage
 import org.multipaz.storage.StorageTableSpec
 import org.multipaz.storage.jdbc.JdbcStorage
@@ -81,6 +87,7 @@ private val ALLOWED_ASSETS = mapOf(
     "logo.png" to ContentType.Image.PNG,
     "card-mdl.jpg" to ContentType.Image.JPEG,
     "card-pid-sd-jwt.jpg" to ContentType.Image.JPEG,
+    "offer-form.js" to ContentType.Application.JavaScript,
 )
 
 private val KEYS_TABLE_SPEC = StorageTableSpec(
@@ -112,6 +119,8 @@ class SimpleIssuerApp(
     val sessionStore: IssuanceSessionStore,
     val statusListStore: StorageStatusListStore,
     val statusListService: StatusListService,
+    val identifierListStore: StorageIdentifierListStore,
+    val identifierListService: IdentifierListService,
     val issuedRecordStore: IssuedRecordStore,
     val server: OpenId4VciServer,
     val trustedProxies: Set<String> = emptySet(),
@@ -245,6 +254,19 @@ suspend fun createSimpleIssuerApp(
     val tokenCipher = OpaqueTokenCipher.loadOrCreate(storage, clock = clock)
     val sessionStore = IssuanceSessionStore.create(storage, clock = clock)
     val nonceStore = IssuerNonceStore(clock = clock)
+    val identifierListStore = StorageIdentifierListStore.create(storage, clock = clock)
+    val identifierListService = IdentifierListService(
+        baseUrl = normalizedBase,
+        signer = IdentifierListSigner { groupKey ->
+            require(groupKey == SampleConfigIds.STATUS_GROUP_DEFAULT) {
+                "Unknown identifier list group '$groupKey'"
+            }
+            dsKey
+        },
+        store = identifierListStore,
+        clock = clock,
+        aggregationUriProvider = { groupKey -> "$normalizedBase/status-list/aggregation/$groupKey" },
+    )
     val statusListStore = StorageStatusListStore.create(storage, clock = clock)
     val statusListService = StatusListService(
         baseUrl = normalizedBase,
@@ -256,10 +278,12 @@ suspend fun createSimpleIssuerApp(
         },
         store = statusListStore,
         clock = clock,
+        extraListUrisProvider = { groupKey -> identifierListService.listIdentifierListUrisForGroup(groupKey) },
     )
     val issuedRecordStore = IssuedRecordStore.create(
         storage = storage,
         statusListStore = statusListStore,
+        identifierListStore = identifierListStore,
         sessionStore = sessionStore,
         clock = clock,
     )
@@ -274,6 +298,8 @@ suspend fun createSimpleIssuerApp(
         dsSigningKey = dsKey,
         statusListStore = statusListStore,
         statusListService = statusListService,
+        identifierListStore = identifierListStore,
+        identifierListService = identifierListService,
         issuedRecordStore = issuedRecordStore,
         sessionStore = sessionStore,
     )
@@ -303,6 +329,8 @@ suspend fun createSimpleIssuerApp(
         sessionStore = sessionStore,
         statusListStore = statusListStore,
         statusListService = statusListService,
+        identifierListStore = identifierListStore,
+        identifierListService = identifierListService,
         issuedRecordStore = issuedRecordStore,
         server = server,
         trustedProxies = trustedProxies,
@@ -377,6 +405,39 @@ private suspend fun readBoundedForm(call: ApplicationCall): Map<String, String> 
     return result
 }
 
+private fun parseRevocationSelection(form: Map<String, String>, isMdoc: Boolean): Pair<Boolean, Boolean> {
+    val explicit = "revocation_options_submitted" in form ||
+        "use_status_list" in form ||
+        "use_identifier_list" in form
+    val useStatusList = if (explicit) form["use_status_list"] == "1" else !isMdoc
+    val useIdentifierList = if (explicit) form["use_identifier_list"] == "1" else isMdoc
+    if (!isMdoc && useIdentifierList) {
+        throw FormBodyException(
+            HttpStatusCode.BadRequest,
+            "Identifier list revocation is only supported for ISO mdoc credentials.",
+        )
+    }
+    return useStatusList to useIdentifierList
+}
+
+private fun formatRevocationNotice(revoked: IssuedCredentialRecord): String {
+    val parts = buildList {
+        if (revoked.statusListId != null && revoked.statusListIndex != null) {
+            add("${revoked.statusListId}#${revoked.statusListIndex}")
+        }
+        if (revoked.identifierListId != null && !revoked.identifierListIdentifierHex.isNullOrBlank()) {
+            val shortHex = if (revoked.identifierListIdentifierHex.length > 12) {
+                "${revoked.identifierListIdentifierHex.take(12)}..."
+            } else {
+                revoked.identifierListIdentifierHex
+            }
+            add("${revoked.identifierListId} ($shortHex)")
+        }
+    }
+    val detail = if (parts.isNotEmpty()) " (${parts.joinToString(", ")})" else ""
+    return "Revoked ${revoked.configurationId} for ${revoked.holderName}$detail."
+}
+
 private suspend fun SimpleIssuerApp.issueCsrfToken(scope: String): String =
     tokenCipher.encrypt(CSRF_PURPOSE_TAG, "csrf:$scope", 2.hours)
 
@@ -422,6 +483,14 @@ fun Application.configureSimpleIssuer(app: SimpleIssuerApp) {
             service = app.statusListService,
             basePath = basePath,
             config = StatusListKtorConfig(
+                clientIpResolver = ipResolver,
+                groupKeyValidator = { it == SampleConfigIds.STATUS_GROUP_DEFAULT },
+            ),
+        )
+        configureIdentifierLists(
+            service = app.identifierListService,
+            basePath = basePath,
+            config = IdentifierListKtorConfig(
                 clientIpResolver = ipResolver,
                 groupKeyValidator = { it == SampleConfigIds.STATUS_GROUP_DEFAULT },
             ),
@@ -480,6 +549,8 @@ fun Application.configureSimpleIssuer(app: SimpleIssuerApp) {
                     return@post
                 }
                 val holder = DEMO_HOLDERS_BY_ID[form["holder_id"].orEmpty()] ?: DEMO_HOLDERS.first()
+                val isMdoc = configId == SampleConfigIds.MDL
+                val (useStatusList, useIdentifierList) = parseRevocationSelection(form, isMdoc)
                 val txSpec = if (form["require_pin"] == "1") {
                     PreAuthorizedTxCodeSpec(numeric = true, length = 4, description = "4-digit PIN")
                 } else {
@@ -488,7 +559,11 @@ fun Application.configureSimpleIssuer(app: SimpleIssuerApp) {
                 val offer = app.server.createPreAuthorizedOffer(
                     PreAuthorizedOfferRequest(
                         configurationId = configId,
-                        applicationData = buildJsonObject { put("holder_id", holder.id) },
+                        applicationData = buildJsonObject {
+                            put("holder_id", holder.id)
+                            put("use_status_list", useStatusList)
+                            put("use_identifier_list", useIdentifierList)
+                        },
                         txCodeSpec = txSpec,
                     )
                 )
@@ -550,11 +625,17 @@ fun Application.configureSimpleIssuer(app: SimpleIssuerApp) {
                     allowUntrustedWallets = app.allowUntrustedWallets,
                     csrfToken = app.issueCsrfToken("home"),
                     records = app.issuedRecordStore.listAll(),
-                    notice = "Revoked ${revoked.configurationId} for ${revoked.holderName} (${revoked.statusListId}#${revoked.statusListIndex}).",
+                    notice = formatRevocationNotice(revoked),
                 )
                 call.respondText(html, ContentType.Text.Html, HttpStatusCode.OK)
             } catch (e: FormBodyException) {
                 call.respondText(renderErrorPage("Request Error", e.message), ContentType.Text.Html, e.status)
+            } catch (e: IssuedRecordNotRevocableException) {
+                call.respondText(
+                    renderErrorPage("Bad Request", e.message ?: "Credential cannot be revoked individually."),
+                    ContentType.Text.Html,
+                    HttpStatusCode.BadRequest,
+                )
             } catch (_: IssuedRecordNotFoundException) {
                 call.respondText(
                     renderErrorPage("Not Found", "Issued credential not found."),
@@ -614,6 +695,9 @@ fun Application.configureSimpleIssuer(app: SimpleIssuerApp) {
                 }
                 val decision = form["decision"].orEmpty()
                 val redirectUrl = if (decision == "approve") {
+                    val pending = app.server.getPendingAuthorization(requestUri)
+                    val isMdoc = pending.configuration.format is CredentialFormat.Mdoc
+                    val (useStatusList, useIdentifierList) = parseRevocationSelection(form, isMdoc)
                     val holder = DEMO_HOLDERS_BY_ID[form["holder_id"].orEmpty()] ?: DEMO_HOLDERS.first()
                     val givenName = sanitizeDisplayValue(form["given_name"], holder.givenName)
                     val familyName = sanitizeDisplayValue(form["family_name"], holder.familyName)
@@ -623,6 +707,8 @@ fun Application.configureSimpleIssuer(app: SimpleIssuerApp) {
                             put("holder_id", holder.id)
                             put("given_name", givenName)
                             put("family_name", familyName)
+                            put("use_status_list", useStatusList)
+                            put("use_identifier_list", useIdentifierList)
                         },
                     )
                 } else {
