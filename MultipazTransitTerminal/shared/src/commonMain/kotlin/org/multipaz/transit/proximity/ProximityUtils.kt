@@ -3,11 +3,12 @@ package org.multipaz.transit.proximity
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.flow.first
 import org.multipaz.cbor.Cbor
-import org.multipaz.mdoc.connectionmethod.MdocConnectionMethodNfcV2
+import org.multipaz.mdoc.connectionmethod.MdocConnectionMethod
 import org.multipaz.mdoc.nfc.MdocHandoverType
 import org.multipaz.mdoc.nfc.ScanMdocReaderResult
 import org.multipaz.mdoc.transport.MdocTransportClosedException
 import org.multipaz.mdoc.transport.MdocTransportException
+import org.multipaz.mdoc.transport.NfcCceTransportMdocReader
 import org.multipaz.nfc.NfcTagLostException
 import org.multipaz.util.Logger
 
@@ -36,11 +37,11 @@ suspend fun handleNfcHandover(
         )
         return false
     }
-    require(scanResult.type == MdocHandoverType.V2_HANDOVER) {
-        "This terminal accepts NFCv2 handover only."
+    require(scanResult.type == MdocHandoverType.CCE_HANDOVER) {
+        "This terminal accepts NFC CCE handover only."
     }
-    require(scanResult.transport.connectionMethod is MdocConnectionMethodNfcV2) {
-        "This terminal accepts NFCv2 NFC-only transfer only."
+    require((scanResult.transport as? NfcCceTransportMdocReader)?.isNfcOnly == true) {
+        "This terminal accepts NFC CCE NFC-only transfer only."
     }
     try {
         proximityReaderModel.apply {

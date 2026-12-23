@@ -33,11 +33,11 @@ internal suspend fun runReaderFlow(
         eSelfKey = session.eReaderKey,
         remotePublicKey = session.deviceEngagement.eDeviceKey,
         encodedSessionTranscript = Cbor.encode(session.sessionTranscript),
-        insertSequenceNumbers = session.nfcHandoverType == MdocHandoverType.V2_HANDOVER
+        insertSequenceNumbers = session.nfcHandoverType == MdocHandoverType.CCE_HANDOVER
     )
 
     try {
-        transport.open(session.deviceEngagement.eDeviceKey)
+        transport.open(session.deviceEngagement.eDeviceKeyBytes)
         Logger.dCbor(TAG, "DeviceRequest", deviceRequest.toDataItem())
         transport.sendMessage(
             sessionEncryption.encryptMessage(
@@ -66,12 +66,8 @@ internal suspend fun runReaderFlow(
  * Creates a transport for one of the connection methods the holder offered in its engagement.
  */
 private fun ProximityReaderSession.createTransport(): MdocTransport {
-    val connectionMethods = MdocConnectionMethod.disambiguate(
-        deviceEngagement.connectionMethods,
-        MdocRole.MDOC_READER
-    )
     return MdocTransportFactory.Default.createTransport(
-        connectionMethod = connectionMethods[0], // TODO: maybe selectConnectionMethod(connectionMethods)
+        connectionMethod = deviceEngagement.connectionMethods[0], // TODO: maybe selectConnectionMethod(connectionMethods)
         role = MdocRole.MDOC_READER,
         options = transportOptions
     )
@@ -105,7 +101,12 @@ private suspend fun MdocTransport.receiveResponse(
                     "Auto-close is enabled, so sending termination message, closing, and " +
                     "ending reader loop"
         )
-        sendMessage(SessionEncryption.encodeStatus(Constants.SESSION_DATA_STATUS_SESSION_TERMINATION))
+        sendMessage(
+            sessionEncryption.encryptMessage(
+                messagePlaintext = null,
+                statusCode = Constants.SESSION_DATA_STATUS_SESSION_TERMINATION
+            )
+        )
     }
     return message?.let { DeviceResponse.fromDataItem(Cbor.decode(it)) }
 }
